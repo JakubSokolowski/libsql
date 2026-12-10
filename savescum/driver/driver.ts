@@ -212,7 +212,11 @@ async function closeBatonQuietly(node: NodeInfo, baton: string | null): Promise<
 
 // Persistent model state across workload episodes (the database persists across episodes).
 const model = {
-  globalMaxRepIdx: 0n,
+  // Authoritative latest replication index reported by primary (or a replica-forwarded write).
+  // May move backwards if primary resets its replication log after a dirty restart.
+  primaryRepIdx: 0n,
+  // Lifetime monotonic peak used only for guidance telemetry (maximize / sometimesGte).
+  peakRepIdx: 0n,
   nextKvOpId: 1,
   nextKvVersion: 1,
   nextTxId: 1,
@@ -234,9 +238,20 @@ const model = {
   stepsSinceHeal: 0,
 };
 
-function observeRepIdx(idx: bigint | null): void {
-  if (idx !== null && idx > model.globalMaxRepIdx) {
-    model.globalMaxRepIdx = idx;
+function observeRepIdx(
+  node: NodeInfo,
+  idx: bigint | null,
+  isPrimaryAuthoritative = node.role === "primary"
+): void {
+  if (idx === null) return;
+  if (isPrimaryAuthoritative) {
+    if (idx < model.primaryRepIdx) {
+      sdk.reachable("primary_rep_idx_reset");
+    }
+    model.primaryRepIdx = idx;
+  }
+  if (idx > model.peakRepIdx) {
+    model.peakRepIdx = idx;
     const asNum = Number(idx);
     if (Number.isSafeInteger(asNum)) {
       sdk.maximize("max_replication_index", asNum);
@@ -298,11 +313,22 @@ function isExpectedSqlTransientError(code: string, message: string): boolean {
 function checkUnexpectedSqlError(node: NodeInfo, opLabel: string, code: string, message: string): void {
   const lower = `${code} ${message}`.toLowerCase();
   if (lower.includes("malformed") || lower.includes("sqlite_corrupt")) {
+    const isProxiedPrimaryError =
+      node.role === "replica" &&
+      (code === "PROXY_ERROR" || lower.includes("error executing a request on the primary"));
+    const corruptOwner = isProxiedPrimaryError ? "primary" : node.name;
     sdk.always(
       "no_sqlite_corruption_error",
       false,
-      { node: node.name, op: opLabel, code, message: message.slice(0, 160) },
-      { signature: `corrupt_${node.name}` }
+      {
+        node: node.name,
+        corruptNode: corruptOwner,
+        proxied: isProxiedPrimaryError,
+        op: opLabel,
+        code,
+        message: message.slice(0, 160),
+      },
+      { signature: `corrupt_${corruptOwner}` }
     );
     return;
   }
@@ -351,7 +377,7 @@ async function runKvOp(
       want_rows: false,
     });
     if (res.kind === "ok") {
-      observeRepIdx(res.maxRepIdx);
+      observeRepIdx(target, res.maxRepIdx, true);
       model.lastKnownKv.set(key, val);
       sdk.kvComplete(clientTag, opId, "ok");
       recordClusterProgress(true, target);
@@ -372,7 +398,7 @@ async function runKvOp(
 
   if (kind === "get") {
     const target = pickReadTarget(ctx);
-    const minRepIdx = model.globalMaxRepIdx;
+    const minRepIdx = model.primaryRepIdx;
     sdk.kvInvoke(clientTag, opId, "get", key);
     const stmt: HranaStmt = {
       sql: "SELECT val FROM kv WHERE k = ?",
@@ -384,7 +410,7 @@ async function runKvOp(
     }
     const res = await execOne(target, stmt);
     if (res.kind === "ok") {
-      observeRepIdx(res.maxRepIdx);
+      observeRepIdx(target, res.maxRepIdx);
       const row = res.results[0]?.rows?.[0];
       const val = row ? cellText(row[0]) : null;
       if (val !== null) {
@@ -435,7 +461,7 @@ async function runKvOp(
 
     const res = await execOne(target, stmt);
     if (res.kind === "ok") {
-      observeRepIdx(res.maxRepIdx);
+      observeRepIdx(target, res.maxRepIdx, true);
       const affected = res.results[0]?.affected_row_count ?? 0;
       if (affected > 0) {
         model.lastKnownKv.set(key, nextVal);
@@ -469,7 +495,7 @@ async function runKvOp(
     want_rows: false,
   });
   if (res.kind === "ok") {
-    observeRepIdx(res.maxRepIdx);
+    observeRepIdx(target, res.maxRepIdx, true);
     const affected = res.results[0]?.affected_row_count ?? 0;
     model.lastKnownKv.delete(key);
     if (affected > 0) {
@@ -572,8 +598,8 @@ async function runElleTransaction(ctx: {
         args: [{ type: "text", value: key }],
         want_rows: true,
       };
-      if (target.role === "replica" && !didWrite && model.globalMaxRepIdx > 0n) {
-        stmt.replication_index = model.globalMaxRepIdx.toString();
+      if (target.role === "replica" && !didWrite && model.primaryRepIdx > 0n) {
+        stmt.replication_index = model.primaryRepIdx.toString();
       }
       const readRes = await hranaPipeline(target, [{ type: "execute", stmt }], baton);
 
@@ -639,7 +665,7 @@ async function runElleTransaction(ctx: {
   );
 
   if (commitRes.kind === "ok") {
-    observeRepIdx(commitRes.maxRepIdx);
+    observeRepIdx(target, commitRes.maxRepIdx, true);
     model.committedTxCount += 1;
     model.milestones.txCommitted = true;
     sdk.sometimes("elle_tx_committed", true);
@@ -675,7 +701,7 @@ async function runLedgerWrite(ctx: { drawChoice<T>(items: readonly T[]): T }): P
   });
 
   if (res.kind === "ok") {
-    observeRepIdx(res.maxRepIdx);
+    observeRepIdx(target, res.maxRepIdx, true);
     model.ackedLedgerSeqs.add(seq);
     sdk.maximize("max_acked_ledger_seqs", model.ackedLedgerSeqs.size);
     recordClusterProgress(true, target);
@@ -696,7 +722,7 @@ async function verifyPrimaryLedgerDurability(): Promise<void> {
     }
     return;
   }
-  observeRepIdx(res.maxRepIdx);
+  observeRepIdx(primary, res.maxRepIdx, true);
   const rows = res.results[0]?.rows ?? [];
   const present = new Set<number>();
   for (const row of rows) {
@@ -794,6 +820,7 @@ async function readTableDigest(node: NodeInfo, minRepIdx?: bigint): Promise<{
   ledgerMaxSeq: number;
   kvDump: string;
   elleDump: string;
+  maxRepIdx: bigint | null;
 } | null> {
   const repStr =
     node.role === "replica" && minRepIdx !== undefined && minRepIdx > 0n
@@ -834,7 +861,7 @@ async function readTableDigest(node: NodeInfo, minRepIdx?: bigint): Promise<{
   if (res.kind !== "ok" || res.results.length < 3) {
     return null;
   }
-  observeRepIdx(res.maxRepIdx);
+  observeRepIdx(node, res.maxRepIdx);
   const ledgerRow = res.results[0]!.rows?.[0];
   const ledgerCount = cellInt(ledgerRow?.[0]) ?? 0;
   const ledgerMaxSeq = cellInt(ledgerRow?.[1]) ?? 0;
@@ -844,7 +871,7 @@ async function readTableDigest(node: NodeInfo, minRepIdx?: bigint): Promise<{
   const elleDump = (res.results[2]!.rows ?? [])
     .map((r) => `${cellText(r[0])}=[${cellText(r[1])}]`)
     .join(";");
-  return { ledgerCount, ledgerMaxSeq, kvDump, elleDump };
+  return { ledgerCount, ledgerMaxSeq, kvDump, elleDump, maxRepIdx: res.maxRepIdx };
 }
 
 async function verifyAfterHealConvergence(): Promise<void> {
@@ -858,9 +885,10 @@ async function verifyAfterHealConvergence(): Promise<void> {
       // Also verify no acked ledger seq disappeared on primary after heal!
       await verifyPrimaryLedgerDurability();
 
+      const targetRepIdx = pDigest.maxRepIdx ?? model.primaryRepIdx;
       let maxLag = 0;
       for (const replica of ALL_NODES.slice(1)) {
-        const rDigest = await readTableDigest(replica, model.globalMaxRepIdx);
+        const rDigest = await readTableDigest(replica, targetRepIdx);
         if (!rDigest) return false;
         const lag = Math.abs(pDigest.ledgerCount - rDigest.ledgerCount);
         if (lag > maxLag) maxLag = lag;
@@ -944,7 +972,7 @@ async function bootstrapCluster(): Promise<void> {
   if (ddl.kind !== "ok") {
     throw new Error(`bootstrap DDL failed: ${JSON.stringify(ddl)}`);
   }
-  observeRepIdx(ddl.maxRepIdx);
+  observeRepIdx(primary, ddl.maxRepIdx, true);
   model.ackedLedgerSeqs.add(0);
   model.maxObservedLedgerCount = 1;
 
@@ -954,7 +982,7 @@ async function bootstrapCluster(): Promise<void> {
     10_000,
     async () => {
       for (const replica of ALL_NODES.slice(1)) {
-        const d = await readTableDigest(replica, model.globalMaxRepIdx);
+        const d = await readTableDigest(replica, model.primaryRepIdx);
         if (!d || d.ledgerCount < 1) return false;
       }
       return true;
