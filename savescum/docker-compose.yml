@@ -1,0 +1,174 @@
+name: libsql-cluster-eval
+
+services:
+  primary:
+    image: ghcr.io/tursodatabase/libsql-server:latest
+    user: "0:0"
+    entrypoint: ["/bin/sqld"]
+    environment:
+      TOKIO_WORKER_THREADS: "1"
+      RUST_LOG: "info"
+      RUST_BACKTRACE: "1"
+    command:
+      - --db-path=/var/lib/sqld/iku.db
+      - --http-listen-addr=0.0.0.0:8080
+      - --grpc-listen-addr=0.0.0.0:5001
+      - --http-self-url=http://primary:8080
+      - --max-log-size=1
+      - --max-log-duration=2
+      - --checkpoint-interval-s=1
+      - --snapshot-at-shutdown
+      - --soft-heap-limit-mb=96
+      - --hard-heap-limit-mb=128
+      - --shutdown-timeout=3
+      - --no-welcome
+    volumes:
+      - primary_data:/var/lib/sqld
+    ports:
+      - "8080:8080"
+      - "5001:5001"
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.5"
+          pids: 192
+    labels:
+      savescum.oracles.log_patterns: "runtime"
+      savescum.oracles.log_pattern.custom: "database disk image is malformed,SQLITE_CORRUPT,assertion failed,fatal runtime error"
+      savescum.oracles.interval_ms: "250"
+      savescum.resources: "true"
+      savescum.resources.interval_ms: "500"
+      savescum.resources.max_fd_growth: "96"
+      savescum.resources.max_thread_growth: "64"
+      savescum.resources.max_rss_growth_mib: "128"
+
+  replica1:
+    image: ghcr.io/tursodatabase/libsql-server:latest
+    user: "0:0"
+    entrypoint: ["/bin/sqld"]
+    environment:
+      TOKIO_WORKER_THREADS: "1"
+      RUST_LOG: "info"
+      RUST_BACKTRACE: "1"
+    command:
+      - --db-path=/var/lib/sqld/iku.db
+      - --http-listen-addr=0.0.0.0:8080
+      - --primary-grpc-url=http://primary:5001
+      - --http-self-url=http://replica1:8080
+      - --http-primary-url=http://primary:8080
+      - --soft-heap-limit-mb=96
+      - --hard-heap-limit-mb=128
+      - --shutdown-timeout=3
+      - --no-welcome
+    depends_on:
+      primary:
+        condition: service_started
+    volumes:
+      - replica1_data:/var/lib/sqld
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.5"
+          pids: 192
+    labels:
+      savescum.oracles.log_patterns: "runtime"
+      savescum.oracles.log_pattern.custom: "database disk image is malformed,SQLITE_CORRUPT,assertion failed,fatal runtime error"
+      savescum.oracles.interval_ms: "250"
+      savescum.resources: "true"
+      savescum.resources.interval_ms: "500"
+      savescum.resources.max_fd_growth: "96"
+      savescum.resources.max_thread_growth: "64"
+      savescum.resources.max_rss_growth_mib: "128"
+
+  replica2:
+    image: ghcr.io/tursodatabase/libsql-server:latest
+    user: "0:0"
+    entrypoint: ["/bin/sqld"]
+    environment:
+      TOKIO_WORKER_THREADS: "1"
+      RUST_LOG: "info"
+      RUST_BACKTRACE: "1"
+    command:
+      - --db-path=/var/lib/sqld/iku.db
+      - --http-listen-addr=0.0.0.0:8080
+      - --primary-grpc-url=http://primary:5001
+      - --http-self-url=http://replica2:8080
+      - --http-primary-url=http://primary:8080
+      - --soft-heap-limit-mb=96
+      - --hard-heap-limit-mb=128
+      - --shutdown-timeout=3
+      - --no-welcome
+    depends_on:
+      primary:
+        condition: service_started
+    volumes:
+      - replica2_data:/var/lib/sqld
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.5"
+          pids: 192
+    labels:
+      savescum.oracles.log_patterns: "runtime"
+      savescum.oracles.log_pattern.custom: "database disk image is malformed,SQLITE_CORRUPT,assertion failed,fatal runtime error"
+      savescum.oracles.interval_ms: "250"
+      savescum.resources: "true"
+      savescum.resources.interval_ms: "500"
+      savescum.resources.max_fd_growth: "96"
+      savescum.resources.max_thread_growth: "64"
+      savescum.resources.max_rss_growth_mib: "128"
+
+  driver:
+    build:
+      context: ./driver
+      dockerfile: Dockerfile
+    environment:
+      PRIMARY_URL: "http://primary:8080"
+      REPLICA_URLS: "http://replica1:8080,http://replica2:8080"
+    depends_on:
+      primary:
+        condition: service_started
+      replica1:
+        condition: service_started
+      replica2:
+        condition: service_started
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.5"
+          pids: 128
+    labels:
+      savescum.role: driver
+      savescum.setup_complete: manual
+      savescum.faults.target: "false"
+      savescum.faults.initial_delay_ms: "200"
+      savescum.faults.min_interval_ms: "300"
+      savescum.faults.max_interval_ms: "900"
+      savescum.faults.restart_delay_ms: "200"
+      savescum.faults.sigterm_grace_ms: "4500"
+      savescum.faults.clock_jump_min_ms: "2000"
+      savescum.faults.clock_jump_max_ms: "15000"
+      savescum.faults.clock_skew_min_ms: "500"
+      savescum.faults.clock_skew_max_ms: "8000"
+      savescum.faults.power_loss_mode: "mixed"
+      savescum.faults.power_loss_volume_mib: "48"
+      savescum.faults.power_loss_sync_on_setup_complete: "true"
+      savescum.faults.fail_stop_policy: "restart"
+      savescum.faults.max_concurrent_net_faults: "2"
+      savescum.faults.swarm: "true"
+      savescum.oracles.log_patterns: "js"
+
+volumes:
+  primary_data:
+    labels:
+      savescum.volume_mib: "48"
+  replica1_data:
+    labels:
+      savescum.volume_mib: "48"
+  replica2_data:
+    labels:
+      savescum.volume_mib: "48"
